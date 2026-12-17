@@ -1,0 +1,50 @@
+name: Test installers
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          set -euxo pipefail
+          v=$(curl -fsS "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/feed/state.json" | jq -r .connector)
+          root="$HOME/.openagents/nodejs"; mkdir -p "$root"
+          npm install --prefix "$root" --ignore-scripts "@openagents-org/agent-launcher@$v"
+          ln -sf "$(which node)" "$root/node"
+          base="$root/node_modules/@openagents-org/agent-launcher/src/adapters/base.js"
+          cp "$base" /tmp/orig.js
+          MUZMESH_REF="file://$PWD" bash install.sh
+          grep -q effort.set "$base"
+          test -f "$HOME/Library/LaunchAgents/com.muzmesh.openagents.plist"
+          bash install.sh uninstall
+          cmp "$base" /tmp/orig.js
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = (Invoke-RestMethod "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/feed/state.json").connector
+          $root = "$env:USERPROFILE\.openagents\nodejs"; New-Item -ItemType Directory -Force $root | Out-Null
+          npm install --prefix $root --ignore-scripts "@openagents-org/agent-launcher@$v"
+          Copy-Item (Get-Command node.exe).Source "$root\node.exe"
+          $base = "$root\node_modules\@openagents-org\agent-launcher\src\adapters\base.js"
+          $orig = (Get-FileHash $base).Hash
+          function Invoke-WebRequest { param([switch]$UseBasicParsing, $Uri, $OutFile) Copy-Item "scripts\muzmesh-update.mjs" $OutFile }
+          Invoke-Expression (Get-Content -Raw install.ps1)
+          if (-not (Select-String -Quiet -SimpleMatch 'effort.set' $base)) { throw 'not patched' }
+          Get-ScheduledTask -TaskName MuzMeshOpenAgents | Out-Null
+          if (-not [Environment]::GetEnvironmentVariable('OPENAGENTS_WORKSPACE_BUNDLE_FEED', 'User')) { throw 'feed not set' }
+          $env:MUZMESH_UNINSTALL = 1
+          Invoke-Expression (Get-Content -Raw install.ps1)
+          if ((Get-FileHash $base).Hash -ne $orig) { throw 'not restored' }

@@ -1,0 +1,188 @@
+diff --git a/src/adapters/base.js b/src/adapters/base.js
+index 044b85c3b..21072a9f4 100644
+--- a/src/adapters/base.js
++++ b/src/adapters/base.js
+@@ -189,6 +189,12 @@ function watchProcessRegistry(adapter, registry) {
+   });
+ }
+ 
++/** An effort level safe to put on a CLI's command line, or null. */
++function cleanEffort(value) {
++  const effort = String(value || '').trim();
++  return /^[a-z][a-z0-9_-]{0,31}$/.test(effort) ? effort : null;
++}
++
+ class BaseAdapter {
+   get _channelProcesses() {
+     return this.__channelProcesses;
+@@ -259,6 +265,9 @@ class BaseAdapter {
+     // discover at startup and via the `model.set` control event; null means
+     // the agent CLI runs with its own default.
+     this.workspaceModel = null;
++    // Workspace-selected reasoning effort (WorkspaceMember.reasoning_effort),
++    // synced the same way; null means the CLI runs at its own default.
++    this.workspaceEffort = null;
+     this._lastControlId = null;
+     this._controlWake = null;
+     this._CONTROL_POLL_DEADLINE_MS = CONTROL_POLL_DEADLINE_MS;
+@@ -508,6 +517,11 @@ class BaseAdapter {
+     // Announce agent to workspace
+     await this._joinWorkspace();
+ 
++    try {
++      this.workspaceEffort = cleanEffort(fs.readFileSync(this._localEffortPath(), 'utf-8').trim());
++      if (this.workspaceEffort) this._log(`Loaded reasoning effort: ${this.workspaceEffort}`);
++    } catch {}
++
+     // Sync workspace-managed skills into disabledModules
+     try {
+       const agents = await Promise.race([
+@@ -1112,6 +1126,26 @@ class BaseAdapter {
+       // a staleness check (claude.js) respawn on the next message.
+       this.workspaceModel = (payload && payload.model) || null;
+       this._log(`Workspace model set to ${this.workspaceModel || '(default)'}`);
++    } else if (action === 'effort.set') {
++      this.workspaceEffort = cleanEffort(payload && payload.reasoning_effort);
++      this._saveLocalEffort();
++      this._log(`Reasoning effort set to ${this.workspaceEffort || '(default)'}`);
++    }
++  }
++
++  /** Local patch: the effort choice lives on this computer, one file per agent. */
++  _localEffortPath() {
++    const safe = (s) => String(s).replace(/[^\w.-]/g, '_');
++    return path.join(os.homedir(), '.openagents', 'reasoning-effort', `${safe(this.workspaceId)}__${safe(this.agentName)}`);
++  }
++
++  _saveLocalEffort() {
++    try {
++      const file = this._localEffortPath();
++      fs.mkdirSync(path.dirname(file), { recursive: true });
++      fs.writeFileSync(file, this.workspaceEffort || '');
++    } catch (e) {
++      this._log(`Could not save reasoning effort: ${e.message}`, 'warn');
+     }
+   }
+ 
+diff --git a/src/adapters/claude.js b/src/adapters/claude.js
+index bd97524ec..b4e30aa88 100644
+--- a/src/adapters/claude.js
++++ b/src/adapters/claude.js
+@@ -566,6 +566,9 @@ class ClaudeAdapter extends BaseAdapter {
+     if (this.workspaceModel) {
+       cmd.push('--model', this.workspaceModel);
+     }
++    if (this.workspaceEffort) {
++      cmd.push('--effort', this.workspaceEffort);
++    }
+     const disallowedTools = ['AskUserQuestion', 'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup'];
+     if (runMode === 'guest') {
+       disallowedTools.push(...GUEST_DISALLOWED_TOOLS);
+@@ -1666,13 +1669,16 @@ class ClaudeAdapter extends BaseAdapter {
+       const modeStale = existingPP.spawnMode !== this._effectiveMode(msgChannel);
+       const pinnedStale = pinnedHash !== null && existingPP.pinnedHash !== pinnedHash;
+       const modelStale = (existingPP.spawnModel || null) !== (this.workspaceModel || null);
+-      if (modeStale || modelStale) {
++      const effortStale = (existingPP.spawnEffort || null) !== (this.workspaceEffort || null);
++      if (modeStale || modelStale || effortStale) {
+         // Kill it and fall through to a fresh spawn: --resume keeps the
+         // conversation (it lives in the CLI transcript), while the new spawn
+         // carries the current mode / model flags (and the current pins).
+         this._log(modeStale
+           ? `Mode changed to ${this._effectiveMode(msgChannel)} for ${msgChannel} — respawning with resume`
+-          : `Model changed to ${this.workspaceModel || '(default)'} for ${msgChannel} — respawning with resume`);
++          : modelStale
++            ? `Model changed to ${this.workspaceModel || '(default)'} for ${msgChannel} — respawning with resume`
++            : `Reasoning effort changed to ${this.workspaceEffort || '(default)'} for ${msgChannel} — respawning with resume`);
+         await this._killPersistentProc(msgChannel);
+       } else {
+         // A pinned-knowledge change no longer restarts the process. The
+@@ -1794,6 +1800,7 @@ class ClaudeAdapter extends BaseAdapter {
+         ]);
+         pp.spawnMode = this._effectiveMode(msgChannel);
+         pp.spawnModel = this.workspaceModel || null;
++        pp.spawnEffort = this.workspaceEffort || null;
+         const resumed = attempt === 0 && (!!this._channelSessions[msgChannel] || !!forkSourceId);
+         this._log(`Spawned persistent process for ${msgChannel} (attempt ${attempt + 1})`);
+ 
+diff --git a/src/adapters/codex.js b/src/adapters/codex.js
+index 63a691c75..093e4c6be 100644
+--- a/src/adapters/codex.js
++++ b/src/adapters/codex.js
+@@ -681,7 +681,7 @@ class CodexAdapter extends BaseAdapter {
+           '-c', `model_providers.openagents.env_key=${q('OPENAI_API_KEY')}`,
+           '-c', `model_providers.openagents.wire_api=${q('responses')}`,
+         );
+-        if (this._customProvider.reasoningEffort) {
++        if (this._customProvider.reasoningEffort && !this.workspaceEffort) {
+           cmd.push('-c', `model_reasoning_effort=${q(this._customProvider.reasoningEffort)}`);
+         }
+       }
+@@ -692,6 +692,12 @@ class CodexAdapter extends BaseAdapter {
+         cmd.push(...(effectiveModel ? own.filter((arg, i) => !(arg.startsWith('model=') || own[i + 1]?.startsWith('model='))) : own));
+       }
+ 
++      // Workspace-picked effort (agent profile panel). After the provider and
++      // guest args, so it wins over an effort either of them carries.
++      if (this.workspaceEffort) {
++        cmd.push('-c', `model_reasoning_effort=${JSON.stringify(this.workspaceEffort)}`);
++      }
++
+       // Working directory
+       if (this.workingDir) {
+         cmd.push('-C', this.workingDir);
+diff --git a/src/cli-models.js b/src/cli-models.js
+index 1e1a57af1..c690d4012 100644
+--- a/src/cli-models.js
++++ b/src/cli-models.js
+@@ -37,6 +37,13 @@ function cleanId(value) {
+   return MODEL_ID_RE.test(id) ? id : null;
+ }
+ 
++/** The reasoning effort levels a CLI reported for one model, as picker fields. */
++function effortFields(levels) {
++  const efforts = [...new Set((Array.isArray(levels) ? levels : [])
++    .filter((e) => typeof e === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(e)))];
++  return efforts.length ? { efforts } : {};
++}
++
+ /** A label cut to a length the picker can show; falls back to the id. */
+ function cleanLabel(label, id) {
+   const text = typeof label === 'string' ? label.trim() : '';
+@@ -61,7 +68,9 @@ function parseCodexModels(text) {
+     .forEach(({ m }) => {
+       const id = cleanId(m.slug);
+       if (!id || seen.has(id)) return;
+-      seen.set(id, { id, label: cleanLabel(m.display_name, id) });
++      const levels = Array.isArray(m.supported_reasoning_levels)
++        ? m.supported_reasoning_levels.map((l) => l && l.effort) : [];
++      seen.set(id, { id, label: cleanLabel(m.display_name, id), ...effortFields(levels) });
+     });
+   return [...seen.values()].slice(0, MAX_MODELS);
+ }
+@@ -97,12 +106,22 @@ function parseClaudeModels(text) {
+     }
+   }
+   const seen = new Map();
++  // "default" is the picker's "let the CLI decide", which the workspace
++  // picker already offers as its own first entry. It is not listed, but the
++  // model it resolves to is marked, so the picker knows that model's levels.
++  const fallback = (models || []).find((m) => m && m.value === 'default');
++  let defaultResolved = (fallback && fallback.resolvedModel) || null;
+   for (const m of models || []) {
+     const id = cleanId(m && m.value);
+-    // "default" is the picker's "let the CLI decide", which the workspace
+-    // picker already offers as its own first entry.
+     if (!id || id === 'default' || seen.has(id)) continue;
+-    seen.set(id, { id, label: cleanLabel(claudeLabel(m), id) });
++    const isDefault = Boolean(defaultResolved) && m.resolvedModel === defaultResolved;
++    if (isDefault) defaultResolved = null;
++    seen.set(id, {
++      id,
++      label: cleanLabel(claudeLabel(m), id),
++      ...effortFields(m.supportsEffort ? m.supportedEffortLevels : []),
++      ...(isDefault ? { cliDefault: true } : {}),
++    });
+   }
+   return [...seen.values()].slice(0, MAX_MODELS);
+ }

@@ -1,0 +1,96 @@
+name: Build and publish
+on:
+  push:
+    branches: [main]
+    paths: ['patches/**', 'scripts/**', '.github/workflows/release.yml']
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: release
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.c.outputs.build }}
+      upstream: ${{ steps.c.outputs.upstream }}
+      state: ${{ steps.c.outputs.state }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: c
+        run: |
+          set -euo pipefail
+          commit=$(curl -fsS https://dl.openagents.org/workspace-bundle/desktop/latest.json | jq -r '.payload | fromjson | .commit')
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          connector=$(npm view @openagents-org/agent-launcher version)
+          [[ "$connector" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          ours=$(git rev-parse HEAD:patches)
+          state=$(jq -cn --arg c "$commit" --arg n "$connector" --arg o "$ours" '{commit:$c,connector:$n,patches:$o}')
+          old=$(curl -fsS "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/feed/state.json" | jq -c . || echo none)
+          if [ "$state" = "$old" ] && [ "$GITHUB_EVENT_NAME" = schedule ]; then echo "build=false" >> "$GITHUB_OUTPUT"; else echo "build=true" >> "$GITHUB_OUTPUT"; fi
+          echo "upstream=$(jq -cn --arg c "$commit" --arg n "$connector" '{commit:$c,connector:$n}')" >> "$GITHUB_OUTPUT"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node scripts/build.mjs "$RUNNER_TEMP/out"
+        env:
+          UPSTREAM: ${{ needs.check.outputs.upstream }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build
+          path: ${{ runner.temp }}/out
+          include-hidden-files: true
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: build
+          path: ${{ runner.temp }}/out
+      - run: |
+          set -euo pipefail
+          feed="$RUNNER_TEMP/feed"
+          auth="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code "$auth" refs/heads/feed >/dev/null; then
+            git clone -q --depth 1 -b feed "$auth" "$feed"
+          else
+            git init -q -b feed "$feed"; git -C "$feed" remote add origin "$auth"
+          fi
+          SIGNING_KEY="$KEY" node scripts/sign.mjs "$RUNNER_TEMP/out" "$feed"
+          cd "$feed"
+          git checkout -q --orphan next
+          git add -A
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "Publish $STATE"
+          git push -qf origin next:feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.SIGNING_KEY }}
+          STATE: ${{ needs.check.outputs.state }}
+  alert:
+    needs: [check, build, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - run: |
+          open=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title Update needs attention" --json number --jq length)
+          [ "$open" != "0" ] || gh issue create -R "$GITHUB_REPOSITORY" --title "Update needs attention" \
+            --body "The latest OpenAgents update or one of our changes did not build, so nothing was published. The team stays on the last working version. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,334 @@
+diff --git a/workspace/frontend/components/agents/agent-profile-model-card.tsx b/workspace/frontend/components/agents/agent-profile-model-card.tsx
+index 940c934a1..8314639a1 100644
+--- a/workspace/frontend/components/agents/agent-profile-model-card.tsx
++++ b/workspace/frontend/components/agents/agent-profile-model-card.tsx
+@@ -27,6 +27,60 @@ function ModelSection({ busy, children }: { busy?: boolean; children: ReactNode
+   );
+ }
+ 
++const EFFORT_KEYS = {
++  minimal: 'agents.effortMinimal',
++  low: 'agents.effortLow',
++  medium: 'agents.effortMedium',
++  high: 'agents.effortHigh',
++  xhigh: 'agents.effortXhigh',
++  max: 'agents.effortMax',
++  ultra: 'agents.effortUltra',
++  persistent: 'agents.effortPersistent',
++} as const;
++
++/** Reasoning effort, under the model it belongs to, and what the next reply runs on. */
++function EffortField({ m }: { m: AgentModelOptions }) {
++  const t = useT();
++  const { currentModel, currentEffort, effortLevels, pickerOptions } = m;
++  // A level the CLI has not heard of yet is shown by its own name.
++  const label = (level: string) => (level in EFFORT_KEYS ? t(EFFORT_KEYS[level as keyof typeof EFFORT_KEYS]) : level);
++  // A saved level the list lacks stays listed, as an unlisted model does.
++  const options = currentEffort && !effortLevels.includes(currentEffort)
++    ? [currentEffort, ...effortLevels]
++    : effortLevels;
++  const model = currentModel
++    ? pickerOptions?.find((o) => o.id === currentModel)?.label || currentModel
++    : pickerOptions?.find((o) => o.cliDefault)?.label || t('agents.effortDefaultModel');
++  return (
++    <>
++      <span className="pt-1 text-xs font-medium text-foreground/80">{t('agents.fieldEffort')}</span>
++      <Select
++        value={currentEffort || DEFAULT_MODEL}
++        onValueChange={(v) => void m.handleEffortChange(v === DEFAULT_MODEL ? '' : v)}
++        disabled={m.savingModel || options.length === 0}
++      >
++        <SelectTrigger className="w-full" aria-label={t('agents.fieldEffort')}>
++          <SelectValue />
++        </SelectTrigger>
++        <SelectContent>
++          <SelectGroup>
++            <SelectItem value={DEFAULT_MODEL}>{t('agents.effortDefault')}</SelectItem>
++            {options.map((level) => (
++              <SelectItem key={level} value={level}>{label(level)}</SelectItem>
++            ))}
++          </SelectGroup>
++        </SelectContent>
++      </Select>
++      {options.length === 0 && <p className={HINT}>{t('agents.effortUnsupported')}</p>}
++      <p className={HINT} data-effective-model>
++        {currentEffort
++          ? t('agents.effortEffective', { model, effort: label(currentEffort) })
++          : t('agents.effortEffectiveDefault', { model })}
++      </p>
++    </>
++  );
++}
++
+ /** The model a managed agent, or one someone shared, runs on. */
+ export function ReadOnlyModelCard({ model, managed }: { model: string; managed: boolean }) {
+   const t = useT();
+@@ -133,6 +187,7 @@ export function ModelCard({ m }: { m: AgentModelOptions }) {
+           </SelectContent>
+         </Select>
+       )}
++      {m.effortApplies && !modelLoading && <EffortField m={m} />}
+       {modelApplies && !catalogFits && endpointHost && (
+         <p className={HINT}>
+           {liveLoading
+diff --git a/workspace/frontend/components/agents/use-agent-model-options.ts b/workspace/frontend/components/agents/use-agent-model-options.ts
+index afd30a0e0..dc29f7912 100644
+--- a/workspace/frontend/components/agents/use-agent-model-options.ts
++++ b/workspace/frontend/components/agents/use-agent-model-options.ts
+@@ -4,8 +4,15 @@ import { toast } from 'sonner';
+ import { workspaceApi } from '@/lib/api';
+ import { useT } from '@/lib/i18n';
+ import { curatedModelsFitEndpoint } from '@/lib/model-picker';
++import { effortLevelsFor } from '@/lib/reasoning-effort';
+ import type { CloudAgentConfig, AgentCatalogModel, NodeCommand, WorkspaceAgent, WorkspaceNode } from '@/lib/types';
+ 
++const effortKey = (name: string) => `oa-local-effort:${name}`;
++function readEffort(name?: string): string {
++  if (!name) return '';
++  try { return window.localStorage.getItem(effortKey(name)) || ''; } catch { return ''; }
++}
++
+ /**
+  * Ask the agent's node which models its endpoint serves. The node holds the
+  * key, so this is a node command, answered on the node's next heartbeat.
+@@ -175,6 +182,16 @@ export function useAgentModelOptions({ agent, isCloud, cloudConfig, setCloudConf
+     || (!catalogFits && !liveModels?.length)
+   );
+ 
++  // Local build: the hosted server has no effort field, so the choice goes to
++  // the agent as a control event (its launcher persists it) and is remembered
++  // here for display.
++  const [effortState, setEffortState] = useState<{ name?: string; value: string }>({ value: '' });
++  const saveEffort = useCallback(async (name: string, value: string) => {
++    await workspaceApi.sendAgentControl(name, 'effort.set', { reasoning_effort: value || null });
++    try { window.localStorage.setItem(effortKey(name), value); } catch {}
++    setEffortState({ name, value });
++  }, []);
++
+   const handleModelChange = useCallback(async (value: string) => {
+     if (!agent) return;
+     setSavingModel(true);
+@@ -184,6 +201,9 @@ export function useAgentModelOptions({ agent, isCloud, cloudConfig, setCloudConf
+         const configs = await workspaceApi.listCloudAgents();
+         setCloudConfig(configs.find((c) => c.agentName === agent.agentName) || null);
+       } else {
++        // An effort the new model does not take is cleared in the same save.
++        const stored = readEffort(agent.agentName);
++        if (stored && !effortLevelsFor(accountModels, value).includes(stored)) await saveEffort(agent.agentName, '');
+         await workspaceApi.updateMember(agent.agentName, { model: value });
+         await refreshWorkspace();
+       }
+@@ -193,9 +213,30 @@ export function useAgentModelOptions({ agent, isCloud, cloudConfig, setCloudConf
+     } finally {
+       setSavingModel(false);
+     }
+-  }, [agent, isCloud, refreshWorkspace, t]);
++  }, [agent, isCloud, accountModels, refreshWorkspace, saveEffort, t]);
++
++  const currentEffort = effortState.name === agent?.agentName ? effortState.value : readEffort(agent?.agentName);
++  const effortLevels = effortLevelsFor(accountModels, currentModel);
++  // Offered only when both ends support it: the server returns the field, and
++  // the agent's launcher reports levels for at least one of its CLI's models.
++  const effortApplies = !isCloud && modelApplies && Boolean(agent)
++    && Boolean(accountModels?.some((m) => m.efforts?.length));
++
++  const handleEffortChange = useCallback(async (value: string) => {
++    if (!agent) return;
++    setSavingModel(true);
++    try {
++      await saveEffort(agent.agentName, value);
++      toast.success(t('agents.effortSaved'));
++    } catch {
++      toast.error(t('agents.effortSaveFailed'));
++    } finally {
++      setSavingModel(false);
++    }
++  }, [agent, saveEffort, t]);
+ 
+   return {
++    currentEffort, effortLevels, effortApplies, handleEffortChange,
+     isCloud, cloudConfig, currentModel, modelDraft, setModelDraft, pickerOptions, modelLoading, typeModel,
+     savingModel, modelApplies, endpointHost, catalogFits, liveModels, liveLoading, liveError,
+     accountModels, setManualEntry, modelLoadError, reload: () => setModelReload((value) => value + 1),
+diff --git a/workspace/frontend/lib/api.ts b/workspace/frontend/lib/api.ts
+index 7150de94a..cf737351c 100644
+--- a/workspace/frontend/lib/api.ts
++++ b/workspace/frontend/lib/api.ts
+@@ -595,7 +595,7 @@ class WorkspaceApi {
+     });
+   }
+ 
+-  async updateMember(agentName: string, updates: { description?: string; role?: string; enabled_skills?: Record<string, boolean>; display_name?: string; model?: string }): Promise<unknown> {
++  async updateMember(agentName: string, updates: { description?: string; role?: string; enabled_skills?: Record<string, boolean>; display_name?: string; model?: string; reasoning_effort?: string }): Promise<unknown> {
+     return this.request(`/v1/workspaces/${this.workspaceId}/members/${agentName}`, {
+       method: 'PATCH',
+       body: JSON.stringify(updates),
+@@ -1628,6 +1628,7 @@ class WorkspaceApi {
+       description: a.description || null,
+       enabledSkills: a.enabled_skills || null,
+       model: a.model || null,
++      reasoningEffort: a.reasoning_effort,
+       status: a.status,
+       lastHeartbeatAt: null,
+       joinedAt: null,
+diff --git a/workspace/frontend/lib/i18n/messages/en-US.ts b/workspace/frontend/lib/i18n/messages/en-US.ts
+index 70debd2b9..587d8c4ae 100644
+--- a/workspace/frontend/lib/i18n/messages/en-US.ts
++++ b/workspace/frontend/lib/i18n/messages/en-US.ts
+@@ -3993,6 +3993,22 @@ export const messages = {
+     modelSaveFailed: 'Failed to update model',
+     modelManagedHint: 'Managed by OpenAgents — Yumi’s model and credentials are set by the server and can’t be changed here.',
+     modelHint: 'The agent switches to this model on its next reply.',
++    fieldEffort: 'Reasoning effort',
++    effortDefault: 'Default',
++    effortMinimal: 'Minimal',
++    effortLow: 'Low',
++    effortMedium: 'Medium',
++    effortHigh: 'High',
++    effortXhigh: 'Extra high',
++    effortMax: 'Max',
++    effortUltra: 'Ultra',
++    effortPersistent: 'Persistent',
++    effortDefaultModel: 'Default model',
++    effortEffective: 'Next reply: {model} · {effort} effort',
++    effortEffectiveDefault: 'Next reply: {model} · default effort',
++    effortUnsupported: 'This model has no reasoning effort setting.',
++    effortSaved: 'Reasoning effort updated',
++    effortSaveFailed: 'Could not update reasoning effort',
+     modelCustomPlaceholder: 'Model id (empty: the agent decides)',
+     modelCustomHint: 'This agent calls {host}, which the preset model list is not for. Enter a model id that endpoint serves.',
+     modelLiveLoading: 'Reading the models {host} serves…',
+diff --git a/workspace/frontend/lib/i18n/messages/zh-CN.ts b/workspace/frontend/lib/i18n/messages/zh-CN.ts
+index 4b8777d59..34621d0ec 100644
+--- a/workspace/frontend/lib/i18n/messages/zh-CN.ts
++++ b/workspace/frontend/lib/i18n/messages/zh-CN.ts
+@@ -3960,6 +3960,22 @@ export const messages: Messages = {
+     modelSaveFailed: '模型更新失败',
+     modelManagedHint: '由 OpenAgents 托管 — Yumi 的模型和凭据由服务器统一设置，无法在此更改。',
+     modelHint: '智能体将在下一次回复时切换到该模型。',
++    fieldEffort: '推理强度',
++    effortDefault: '默认',
++    effortMinimal: '最低',
++    effortLow: '低',
++    effortMedium: '中',
++    effortHigh: '高',
++    effortXhigh: '超高',
++    effortMax: '最高',
++    effortUltra: '极限',
++    effortPersistent: '持续',
++    effortDefaultModel: '默认模型',
++    effortEffective: '下一次回复：{model} · 推理强度{effort}',
++    effortEffectiveDefault: '下一次回复：{model} · 默认推理强度',
++    effortUnsupported: '该模型不支持设置推理强度。',
++    effortSaved: '推理强度已更新',
++    effortSaveFailed: '无法更新推理强度',
+     modelCustomPlaceholder: '模型 ID（留空则由智能体决定）',
+     modelCustomHint: '该智能体连接的是 {host}，预置模型列表不适用于这个端点。请填写该端点支持的模型 ID。',
+     modelLiveLoading: '正在读取 {host} 提供的模型…',
+diff --git a/workspace/frontend/lib/reasoning-effort.test.ts b/workspace/frontend/lib/reasoning-effort.test.ts
+new file mode 100644
+index 000000000..4358aad21
+--- /dev/null
++++ b/workspace/frontend/lib/reasoning-effort.test.ts
+@@ -0,0 +1,38 @@
++import { describe, expect, it } from 'vitest';
++import { effortLevelsFor } from './reasoning-effort';
++
++const codex = [
++  { id: 'sol', label: 'Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
++  { id: 'luna', label: 'Luna', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
++];
++const claude = [
++  { id: 'opus', label: 'Opus', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], cliDefault: true },
++  { id: 'opus-4-6', label: 'Opus 4.6', efforts: ['low', 'medium', 'high', 'max'] },
++  { id: 'haiku-4-5', label: 'Haiku 4.5' },
++];
++
++describe('effortLevelsFor', () => {
++  it('returns what the CLI reported for the picked model', () => {
++    expect(effortLevelsFor(codex, 'sol')).toContain('ultra');
++    expect(effortLevelsFor(codex, 'luna')).not.toContain('ultra');
++    expect(effortLevelsFor(claude, 'opus-4-6')).not.toContain('xhigh');
++  });
++
++  it('offers nothing for a model without an effort setting, or one the CLI did not list', () => {
++    expect(effortLevelsFor(claude, 'haiku-4-5')).toEqual([]);
++    expect(effortLevelsFor(claude, 'something-typed')).toEqual([]);
++  });
++
++  it("uses the CLI's default model when no model is picked", () => {
++    expect(effortLevelsFor(claude, '')).toEqual(claude[0].efforts);
++  });
++
++  it('offers only the shared levels when the CLI does not name its default', () => {
++    expect(effortLevelsFor(codex, '')).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
++  });
++
++  it('offers nothing without a report (older launcher, API key agent)', () => {
++    expect(effortLevelsFor(null, '')).toEqual([]);
++    expect(effortLevelsFor([{ id: 'a', label: 'A' }], '')).toEqual([]);
++  });
++});
+diff --git a/workspace/frontend/lib/reasoning-effort.ts b/workspace/frontend/lib/reasoning-effort.ts
+new file mode 100644
+index 000000000..42823d679
+--- /dev/null
++++ b/workspace/frontend/lib/reasoning-effort.ts
+@@ -0,0 +1,17 @@
++import type { AgentCatalogModel } from './types';
++
++/**
++ * The reasoning effort levels to offer for `modelId`, from what the agent's
++ * CLI reported for each model. With no model picked: the levels of the CLI's
++ * default model where it names one, otherwise only the levels every reported
++ * model accepts, so the choice is valid whichever model the CLI lands on.
++ */
++export function effortLevelsFor(models: AgentCatalogModel[] | null, modelId: string): string[] {
++  if (!models?.length) return [];
++  if (modelId) return models.find((m) => m.id === modelId)?.efforts ?? [];
++  const cliDefault = models.find((m) => m.cliDefault);
++  if (cliDefault) return cliDefault.efforts ?? [];
++  const lists = models.map((m) => m.efforts ?? []).filter((efforts) => efforts.length);
++  if (!lists.length) return [];
++  return lists[0].filter((level) => lists.every((efforts) => efforts.includes(level)));
++}
+diff --git a/workspace/frontend/lib/types.ts b/workspace/frontend/lib/types.ts
+index 840f350c1..a2f3fcd70 100644
+--- a/workspace/frontend/lib/types.ts
++++ b/workspace/frontend/lib/types.ts
+@@ -218,6 +218,8 @@ export interface WorkspaceAgent {
+   enabledSkills: Record<string, unknown> | null;
+   /** User-picked model id; null = the agent's own default. */
+   model: string | null;
++  /** User-picked effort level; null = the agent's own default. Undefined: a server too old to store one. */
++  reasoningEffort?: string | null;
+   status: string;
+   lastHeartbeatAt: string | null;
+   joinedAt: string | null;
+@@ -848,6 +850,10 @@ export interface AgentCatalogModel {
+   id: string;
+   label: string;
+   category?: string;
++  /** Reasoning effort levels the agent's CLI reports for this model. */
++  efforts?: string[];
++  /** The model the agent's CLI runs when none is picked, where it says. */
++  cliDefault?: boolean;
+ }
+ 
+ /** Full per-type detail from GET /v1/agent-catalog/{type}. */
+@@ -1104,6 +1110,7 @@ export interface NetworkAgent {
+   enabled_skills: Record<string, unknown> | null;
+   /** User-picked model id; null = the agent's own default. */
+   model?: string | null;
++  reasoning_effort?: string | null;
+   last_heartbeat_at: string | null;
+   joined_at: string | null;
+   /** True only for the built-in Yumi assistant; false/absent for all others. */
+@@ -1237,6 +1244,7 @@ export function networkAgentToWorkspaceAgent(agent: NetworkAgent): WorkspaceAgen
+     description: agent.description || null,
+     enabledSkills: agent.enabled_skills || null,
+     model: agent.model || null,
++    reasoningEffort: agent.reasoning_effort,
+     status: agent.status,
+     lastHeartbeatAt: agent.last_heartbeat_at || null,
+     joinedAt: agent.joined_at || null,
